@@ -512,16 +512,42 @@ class SystemdScopeOwner implements BoundProcessOwner {
     }
   }
 
+  /**
+   * Wait until the direct process settles or a termination request wakes this observation.
+   * The direct process is a member of its own scope, so the managed range cannot be empty while it
+   * runs; querying the user manager during that time costs one child process per query and decides
+   * nothing. A wake still returns at once so termination observes the range immediately.
+   * @param generation - wake generation the caller observed before the range read.
+   */
+  private async awaitDirectSettlement(generation: number): Promise<void> {
+    if (generation !== this.wakeGeneration) return
+    const wake = Promise.withResolvers<void>()
+    const waiter = { generation, resolve: wake.resolve }
+    this.wakeWaiter = waiter
+    try {
+      await Promise.race([this.direct.settled.then(() => {}, () => {}), wake.promise])
+    } finally {
+      if (this.wakeWaiter === waiter) this.wakeWaiter = undefined
+    }
+  }
+
   async waitForExit(): Promise<void> {
     if (this.stopped) return
     this.observation ??= (async () => {
       let pollIntervalMs = SCOPE_INITIAL_POLL_INTERVAL_MS
       let generation = this.wakeGeneration
       while (await this.rangeActive()) {
+        // An established scope holds the direct process, so only its settlement can empty the range;
+        // a pending launch is still placing the payload and keeps the prompt establishment poll.
+        if (this.establishment === 'established' && this.direct.running()) {
+          await this.awaitDirectSettlement(generation)
+          generation = this.wakeGeneration
+          continue
+        }
+        // Only a settled range can drain survivors; poll for them with the same backoff, which still
+        // skips a delay when a termination request woke this observation during the query.
         await this.waitForPoll(pollIntervalMs, generation)
         generation = this.wakeGeneration
-        // Keep establishment responsive, then reduce systemctl process churn
-        // while systemd remains the authoritative owner of an active range.
         if (this.establishment === 'established') {
           pollIntervalMs = Math.min(pollIntervalMs * 2, SYSTEMCTL_TIMEOUT_MS)
         }

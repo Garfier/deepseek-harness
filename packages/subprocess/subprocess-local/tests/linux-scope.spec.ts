@@ -490,31 +490,45 @@ describe('Linux scope establishment and quiescence', () => {
     launched.result.owner.cleanup?.()
   })
 
-  it('polls promptly before establishment and backs off established active scopes', async () => {
+  it('polls an unestablished launch promptly and waits for the established client to settle', async () => {
     const delays: number[] = []
-    const states = [
-      missingUnit(),
-      activeUnit(),
-      activeUnit(),
-      activeUnit(),
-      activeUnit(),
-      activeUnit(),
-      activeUnit(),
-      activeUnit(),
-      activeUnit(),
-      activeUnit('inactive'),
-    ]
+    const states = [missingUnit(), activeUnit(), activeUnit('inactive')]
     const launched = launch(
       async () => states.shift() ?? activeUnit('inactive'),
       { sleep: async (delayMs) => { delays.push(delayMs) } },
     )
+    let settled = false
+    const waiting = launched.result.owner.waitForExit().finally(() => { settled = true })
 
-    await expect(launched.result.owner.waitForExit()).resolves.toBeUndefined()
-    expect(delays).toEqual([50, 50, 100, 200, 400, 800, 1_600, 3_200, 5_000])
+    // A launch that has not established its scope keeps the prompt establishment poll.
+    await expect.poll(() => delays.length).toBe(1)
+    expect(delays).toEqual([50])
+    expect(settled).toBe(false)
+
+    // Once the scope is established the running client is the only member left to wait for.
+    launched.child.exit(0, null)
+    await expect(waiting).resolves.toBeUndefined()
+    expect(delays).toEqual([50])
     launched.result.owner.cleanup?.()
   })
 
-  it('keeps reloading scopes active and lets terminate wake a backed-off observation', async () => {
+  it('backs off survivor polls of a settled scope to five seconds', async () => {
+    const delays: number[] = []
+    let calls = 0
+    const launched = launch(
+      async () => (++calls <= 10 ? activeUnit() : activeUnit('inactive')),
+      { sleep: async (delayMs) => { delays.push(delayMs) } },
+    )
+    consumeLinuxLaunchRequest(launched.requestPath)
+    launched.child.exit(0, null)
+
+    await expect(launched.result.owner.waitForExit()).resolves.toBeUndefined()
+    expect(delays.slice(0, 4)).toEqual([50, 100, 200, 400])
+    expect(delays.at(-1)).toBe(5_000)
+    launched.result.owner.cleanup?.()
+  })
+
+  it('lets terminate wake a backed-off survivor observation of a settled scope', async () => {
     const states = [activeUnit('reloading'), activeUnit('inactive')]
     const sleeping = Promise.withResolvers<undefined>()
     const sleep = vi.fn(async (_delayMs: number, signal?: AbortSignal) => {
@@ -524,6 +538,7 @@ describe('Linux scope establishment and quiescence', () => {
     })
     const launched = launch(async () => states.shift() ?? activeUnit('inactive'), { sleep })
     consumeLinuxLaunchRequest(launched.requestPath)
+    launched.child.exit(0, null)
     const waiting = launched.result.owner.waitForExit()
     await sleeping.promise
     launched.result.owner.signal('SIGTERM')
@@ -532,6 +547,36 @@ describe('Linux scope establishment and quiescence', () => {
     expect(sleep.mock.calls[0]?.[0]).toBe(50)
     expect(sleep.mock.calls[0]?.[1]?.aborted).toBe(true)
     expect(launched.spawnSync).toHaveBeenCalledOnce()
+    launched.result.owner.cleanup?.()
+  })
+
+  it('lets terminate wake the settlement wait of a running client', async () => {
+    let calls = 0
+    const launched = launch(async () => (++calls === 1 ? activeUnit() : activeUnit('inactive')))
+    consumeLinuxLaunchRequest(launched.requestPath)
+    let settled = false
+    const waiting = launched.result.owner.waitForExit().finally(() => { settled = true })
+
+    await expect.poll(() => calls).toBe(1)
+    expect(settled).toBe(false)
+    launched.result.owner.signal('SIGTERM')
+    await expect(waiting).resolves.toBeUndefined()
+    expect(calls).toBe(2)
+    launched.result.owner.cleanup?.()
+  })
+
+  it('re-reads instead of waiting when terminate lands during the manager query', async () => {
+    const firstQuery = Promise.withResolvers<ReturnType<typeof activeUnit>>()
+    const query = vi.fn()
+      .mockImplementationOnce(() => firstQuery.promise)
+      .mockResolvedValue(activeUnit('inactive'))
+    const launched = launch(query)
+    consumeLinuxLaunchRequest(launched.requestPath)
+    const waiting = launched.result.owner.waitForExit()
+    launched.result.owner.signal('SIGTERM')
+    firstQuery.resolve(activeUnit())
+    await expect(waiting).resolves.toBeUndefined()
+    expect(query).toHaveBeenCalledTimes(2)
     launched.result.owner.cleanup?.()
   })
 
@@ -945,31 +990,46 @@ describe('Linux scope establishment and quiescence', () => {
     launched.result.owner.cleanup?.()
   })
 
-  it('keeps waiting while the client still owns an active scope with no processes', async () => {
+  it('waits for the client to settle before deciding an empty active scope', async () => {
     denyProcessGroups()
     const spawnSync = recordingSystemctl()
-    const states = [activeUnitWithTasks('0'), unloadedUnit()]
-    const launched = launch(async () => states.shift() ?? unloadedUnit(), {
+    let calls = 0
+    const launched = launch(async () => (++calls === 1 ? activeUnitWithTasks('0') : unloadedUnit()), {
       spawnSync: spawnSync as never,
     })
     launched.result.owner.signal('SIGTERM')
-    await expect(launched.result.owner.waitForExit()).resolves.toBeUndefined()
+    let settled = false
+    const waiting = launched.result.owner.waitForExit().finally(() => { settled = true })
+
+    // The client still owns the scope and its launch request is unconsumed, so an empty process
+    // count proves nothing yet.
+    await expect.poll(() => calls).toBe(1)
+    expect(settled).toBe(false)
+
+    launched.child.exit(null, 'SIGTERM')
+    await expect(waiting).resolves.toBeUndefined()
     expect(spawnSync.mock.calls.map(call => call[1]?.[1])).toEqual(['kill'])
     launched.result.owner.cleanup?.()
   })
 
-  it('keeps waiting for an active empty scope no termination has requested', async () => {
-    const states = [activeUnitWithTasks('0'), unloadedUnit()]
-    const launched = launch(async () => states.shift() ?? unloadedUnit())
+  it('keeps waiting while a settled client leaves an active scope no termination requested', async () => {
+    let calls = 0
+    const launched = launch(async () => (++calls === 1 ? activeUnitWithTasks('0') : unloadedUnit()))
+    consumeLinuxLaunchRequest(launched.requestPath)
+    launched.child.exit(0, null)
     await expect(launched.result.owner.waitForExit()).resolves.toBeUndefined()
+    expect(calls).toBe(2)
     expect(launched.spawnSync).not.toHaveBeenCalled()
     launched.result.owner.cleanup?.()
   })
 
-  it('treats an unset process count as unknown and keeps waiting', async () => {
-    const states = [activeUnitWithTasks('[not set]'), unloadedUnit()]
-    const launched = launch(async () => states.shift() ?? unloadedUnit())
+  it('treats an unset process count as unknown rather than empty', async () => {
+    let calls = 0
+    const launched = launch(async () => (++calls === 1 ? activeUnitWithTasks('[not set]') : unloadedUnit()))
+    consumeLinuxLaunchRequest(launched.requestPath)
+    launched.child.exit(0, null)
     await expect(launched.result.owner.waitForExit()).resolves.toBeUndefined()
+    expect(calls).toBe(2)
     expect(launched.spawnSync).not.toHaveBeenCalled()
     launched.result.owner.cleanup?.()
   })
