@@ -418,10 +418,14 @@ export interface SessionProjectionsRequest {
   readonly sessionId: SessionId
 }
 
-/** Exact projections carry their event cut; required migration returns sequence-free cache hints. Null means absent. */
+/**
+ * Exact projections carry their event cut; a cold Session serves its durable checkpoint as sequence-free cache hints,
+ * and required migration returns the same hints. Null means absent.
+ */
 export type SessionProjectionsValue =
   | (SessionProjectionBaseline & { readonly kind: 'sequenced' })
   | { readonly kind: 'migration-required'; readonly values: SessionProjectionValues }
+  | { readonly kind: 'cached'; readonly values: SessionProjectionValues }
   | null
 
 /** One raw Session event in the Remote journal. */
