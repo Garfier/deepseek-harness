@@ -21,6 +21,9 @@ import {
   type ApiSessionAgentResult,
 } from './agent.ts'
 import { SessionCommandController, hasPromptContent } from './commands.ts'
+import { SessionIdleReleaser } from './lifecycle.ts'
+import type {} from '@deepseek-ai/dsh-jobs'
+import type {} from '@deepseek-ai/dsh-subagent'
 import { SessionControlController } from './control.ts'
 import { HistoryController } from './history/controller.ts'
 import { StateController } from './state/controller.ts'
@@ -112,10 +115,28 @@ export interface Config {
   readonly nativeOpen?: boolean
   /** Positive integral milliseconds of list work before yielding between complete rows. */
   readonly listWorkSliceMs?: number
+  /**
+   * Positive integral milliseconds an activated Session may stay resident
+   * without a follower, a running turn, or background work before its Agent
+   * is released. Zero disables idle release.
+   */
+  readonly idleReleaseMs?: number
+  /** Positive integral milliseconds between idle-release sweeps. */
+  readonly idleSweepMs?: number
+  /**
+   * Non-negative cap on resident Agents released oldest-first regardless of
+   * the quiet period. Zero applies only the quiet period.
+   */
+  readonly maxResidentSessions?: number
 }
 
 /** Deployment policy after schema defaults have been applied. */
-type ResolvedConfig = Config & { readonly listWorkSliceMs: number }
+type ResolvedConfig = Config & {
+  readonly listWorkSliceMs: number
+  readonly idleReleaseMs: number
+  readonly idleSweepMs: number
+  readonly maxResidentSessions: number
+}
 
 /** Host integrations replaceable by direct unit tests. */
 export interface SessionControllerInternals {
@@ -152,6 +173,9 @@ export class SessionController extends TypertRemoteService {
   static Config: z<Config, ResolvedConfig> = z.object({
     nativeOpen: z.boolean(),
     listWorkSliceMs: z.natural().min(1).default(16),
+    idleReleaseMs: z.natural().default(600_000),
+    idleSweepMs: z.natural().min(1).default(30_000),
+    maxResidentSessions: z.natural().default(0),
   })
 
   private historyController!: HistoryController
@@ -168,7 +192,13 @@ export class SessionController extends TypertRemoteService {
   private readonly revealPath: (path: string, signal: AbortSignal) => Promise<void>
   private readonly canOpenPath: () => boolean
   private readonly listWorkSliceMs: number
+  private readonly idleReleaseMs: number
+  private readonly idleSweepMs: number
+  private readonly maxResidentSessions: number
   private readonly promotions = new Set<Promise<void>>()
+  /** Sessions whose Agent is running a turn, mirrored from `agent/status`. */
+  private readonly running = new Set<SessionId>()
+  private idle!: SessionIdleReleaser
 
   /**
    * @param ctx - Host context containing the Session capability assembly.
@@ -177,7 +207,11 @@ export class SessionController extends TypertRemoteService {
    */
   constructor(ctx: Context, config: Config, internals: SessionControllerInternals = {}) {
     super(ctx, 'sessionController', { namespace: 'session' })
-    this.listWorkSliceMs = SessionController.Config(config).listWorkSliceMs
+    const resolved = SessionController.Config(config)
+    this.listWorkSliceMs = resolved.listWorkSliceMs
+    this.idleReleaseMs = resolved.idleReleaseMs
+    this.idleSweepMs = resolved.idleSweepMs
+    this.maxResidentSessions = resolved.maxResidentSessions
     this.fileApplications = internals.fileApplications ?? nativeFileApplications
     this.openFileApplication = internals.openFileApplication ?? openNativeFileApplication
     this.openPath = internals.openPath ?? openNativeAssociatedPath
@@ -208,6 +242,28 @@ export class SessionController extends TypertRemoteService {
     this.historyController = new HistoryController(ctx)
     this.stateController = new StateController(ctx, this.historyController)
     this.webController = new WebController(ctx, this.historyController, (observation) => { this.promote(observation) })
+    this.idle = new SessionIdleReleaser(
+      { idleReleaseMs: this.idleReleaseMs, maxResidentSessions: this.maxResidentSessions },
+      {
+        activated: () => this.agents.activatedSessions(),
+        followers: sessionId => this.webController.followerCount(sessionId),
+        running: sessionId => this.running.has(sessionId),
+        busy: sessionId => this.sessionBusy(sessionId),
+        release: async (sessionId) => { await this.agents.release(sessionId) },
+        onError: (sessionId, error) => {
+          ctx.logger.warn(`session-controller: idle release for "${sessionId}" failed: ${errorChain(error)}`)
+        },
+      },
+    )
+    // The sweep stops before the owned handles it releases: this effect is
+    // registered after the Agent controller's own teardown effect.
+    if (this.idleReleaseMs > 0) {
+      ctx.effect(() => {
+        const timer = setInterval(() => { void this.idle.sweep() }, this.idleSweepMs)
+        timer.unref()
+        return () => { clearInterval(timer) }
+      }, 'session-controller.idleRelease')
+    }
     this.listState = new ApiSessionList(ctx, this.listWorkSliceMs)
     await this.commands.initialize()
     ctx.fiber.assertActive()
@@ -235,12 +291,27 @@ export class SessionController extends TypertRemoteService {
     ctx.on('agent/created', publishAgentAvailability)
     ctx.on('agent/disposed', publishAgentAvailability)
     ctx.on('agent/status', ({ agent, status }) => {
-      ctx.emit('api-session/status', agent.id, status === 'running')
+      const running = status === 'running'
+      if (running) {
+        this.running.add(agent.id)
+        this.idle.touch(agent.id)
+      } else {
+        // A settled turn restarts the quiet period rather than starting it
+        // retroactively from whenever the sweep last looked.
+        this.running.delete(agent.id)
+        this.idle.touch(agent.id)
+      }
+      ctx.emit('api-session/status', agent.id, running)
     })
+    ctx.on('agent/disposed', ({ agent }) => {
+      this.running.delete(agent.id)
+      this.idle.forget(agent.id)
+    }, { global: true })
     ctx.on('agent/error', ({ agent, error }) => {
       ctx.emit('api-session/error', agent.id, errorChain(error))
     })
     ctx.on('session/event', (session, event) => {
+      this.idle.touch(session.id)
       if (event.type !== 'user/message' || event.data.source.kind !== 'user') return
       ctx.emit('api-session/activity', session.id, event.time)
     })
@@ -252,6 +323,7 @@ export class SessionController extends TypertRemoteService {
    */
   private promote(observation: SessionObservation): void {
     const sessionId = observation.header.id
+    this.idle.touch(sessionId)
     const task = (async () => {
       using ownedObservation = observation
       const result = await this.agents.resolveObservedAgent(ownedObservation)
@@ -261,6 +333,29 @@ export class SessionController extends TypertRemoteService {
     })
     this.promotions.add(task)
     void task.finally(() => { this.promotions.delete(task) })
+  }
+
+  /**
+   * Whether work outside the turn keeps one Session alive.
+   * A running background job owns an output source and a live subagent
+   * descendant may still report into this Session, so releasing it would stop
+   * work the user can observe.
+   * @param sessionId - resident Session considered for release.
+   * @returns whether a fact outside this controller still needs the Agent.
+   */
+  private async sessionBusy(sessionId: SessionId): Promise<boolean> {
+    const jobs = this.ctx.get('jobs')
+    if (jobs !== undefined && jobs.list(sessionId).some(job => job.owner === sessionId
+      && (job.status === 'running' || job.status === 'stopping'))) return true
+    const subagents = this.ctx.get('subagents')
+    if (subagents === undefined) return false
+    try {
+      return (await subagents.listDescendants(sessionId)).length > 0
+    } catch (error: unknown) {
+      // An unreadable child catalog must not make the Session releasable.
+      this.ctx.logger.warn(`session-controller: subagent retention for "${sessionId}" failed: ${errorChain(error)}`)
+      return true
+    }
   }
 
   /**

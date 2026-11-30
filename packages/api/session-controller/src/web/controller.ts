@@ -2,6 +2,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
 import type { HistoryController } from '../history/controller.ts'
 import { addressId, rejectNotFound } from '../history.ts'
@@ -11,6 +12,9 @@ import type { SessionFollowFrame, SessionFollowRequest } from '../types.ts'
 
 /** Combines opening data and consumes transformed listener output from one queue. */
 export class WebController {
+
+  /** Open follow streams per Session; a Session stays activated only while this is nonzero. */
+  private readonly followers = new Map<SessionId, number>()
 
   /**
    * @param ctx - Host context carrying Session queries and identity projections.
@@ -24,12 +28,39 @@ export class WebController {
   ) {}
 
   /**
+   * Followers currently attached to one Session.
+   * @param sessionId - Session whose open follow streams are counted.
+   * @returns the number of live followers.
+   */
+  followerCount(sessionId: SessionId): number {
+    return this.followers.get(sessionId) ?? 0
+  }
+
+  /**
    * Open a history snapshot and follow uncovered history and assistant notifications.
    * @param request - Session identity, page budget, assistant output and optional activation (default false).
    * @param signal - cancellation for opening and streaming.
    * @returns an opening snapshot followed by uncovered queued increments.
    */
   async *follow(request: SessionFollowRequest, signal: AbortSignal): AsyncIterable<SessionFollowFrame> {
+    const sessionId = addressId(request.address)
+    this.followers.set(sessionId, this.followerCount(sessionId) + 1)
+    try {
+      yield* this.open(request, signal)
+    } finally {
+      const remaining = this.followerCount(sessionId) - 1
+      if (remaining > 0) this.followers.set(sessionId, remaining)
+      else this.followers.delete(sessionId)
+    }
+  }
+
+  /**
+   * Serve one follow stream; the caller owns follower accounting.
+   * @param request - Session identity, page budget, assistant output and optional activation.
+   * @param signal - cancellation for opening and streaming.
+   * @returns an opening snapshot followed by uncovered queued increments.
+   */
+  private async *open(request: SessionFollowRequest, signal: AbortSignal): AsyncIterable<SessionFollowFrame> {
     const sessionId = addressId(request.address)
     const spec = resolveHistoryRequest(request)
     using queue = new ListenerBuffer<SessionFollowFrame>(this.ctx, signal)

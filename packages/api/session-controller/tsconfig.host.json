@@ -22,6 +22,7 @@
     "src/state/controller.ts",
     "src/state/listener.ts",
     "src/web/controller.ts",
+    "src/lifecycle.ts",
     "src/list.ts",
     "src/media-references.ts",
     "src/archived-session-gate.ts",
