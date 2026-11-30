@@ -1,0 +1,22 @@
+# Bilingual-pair consistency record for 2026-11-30-bounded-web-host-session-residency.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/architecture/2026-11-30-bounded-web-host-session-residency.md
+/agent-note-bound-web-host-residency-for-activated-and-prepared-sessions:
+  en: d54105cc0926a2bb
+  zh: dd636aadb104a3f6
+/agent-note-bound-web-host-residency-for-activated-and-prepared-sessions/problem:
+  en: f69532628aeefde7
+  zh: 535a0e9d0c6c93b2
+/agent-note-bound-web-host-residency-for-activated-and-prepared-sessions/decision:
+  en: 4a88de57f027122f
+  zh: b05e88d704718855
+/agent-note-bound-web-host-residency-for-activated-and-prepared-sessions/measured:
+  en: 4e6565490b9931a6
+  zh: 36c27a580f15b2f8
+/agent-note-bound-web-host-residency-for-activated-and-prepared-sessions/alternatives-considered:
+  en: c00399a3a226006f
+  zh: 6f134c5270265877
+/agent-note-bound-web-host-residency-for-activated-and-prepared-sessions/consequences:
+  en: 8649c5583a6282c0
+  zh: 9dbb73dd831b71cd
