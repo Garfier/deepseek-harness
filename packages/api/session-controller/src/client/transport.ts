@@ -210,9 +210,11 @@ export class SessionEventStream extends RemoteJournalStream<
     SessionHistoryRecord, number, SessionJournalPage, SessionAssistantStreamFrame
   >> {
     let assistantRevision: number | undefined
+    // Opening reads history without resuming a Host Agent: the Agent that
+    // keeps the Session's whole log resident is created by the first prompt or
+    // command, not by looking at the Session.
     for await (const frame of this.remote.session.follow({
       address: this.address,
-      activate: true,
       assistantStream: true,
       ...this.repairRequest(request),
     }, signal)) {
