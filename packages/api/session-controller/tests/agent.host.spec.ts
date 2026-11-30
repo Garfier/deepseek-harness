@@ -264,3 +264,72 @@ describe('ApiSession creation', () => {
       .rejects.toThrow('failed to ensure project directory')
   })
 })
+
+describe('ApiSession Agent ownership', () => {
+  /** Prepared observation a caller would have read before activating. */
+  function observation(meta: SessionHeader): SessionObservation {
+    return {
+      source: 'prepared',
+      header: meta,
+      events: [],
+      cursor: -1,
+      projections: { asOfSeq: -1, values: {} },
+      retain: vi.fn(),
+      [Symbol.dispose]: vi.fn(),
+    } as unknown as SessionObservation
+  }
+
+  it('keeps the resumed handle and releases its Agent on demand', async () => {
+    const { ctx, agents } = await harness()
+    const meta = header('owned-release')
+    const resumed = unpublishedAgent(ctx, meta)
+    const dispose = vi.fn(() => Promise.resolve())
+    vi.spyOn(ctx.agents, 'resume').mockResolvedValue({ agent: resumed, dispose })
+
+    await expect(agents.resolveObservedAgent(observation(meta))).resolves.toEqual({ agent: resumed })
+    expect(agents.activatedSessions()).toEqual([meta.id])
+
+    await expect(agents.release(meta.id)).resolves.toBe(true)
+    expect(dispose).toHaveBeenCalledTimes(1)
+    expect(agents.activatedSessions()).toEqual([])
+
+    await expect(agents.release(meta.id)).resolves.toBe(false)
+  })
+
+  it('makes a resume admitted during release wait for the teardown', async () => {
+    const { ctx, agents } = await harness()
+    const meta = header('owned-race')
+    const first = unpublishedAgent(ctx, meta)
+    const second = unpublishedAgent(ctx, meta)
+    const gate = Promise.withResolvers<undefined>()
+    const dispose = vi.fn(() => gate.promise)
+    const resume = vi.spyOn(ctx.agents, 'resume')
+      .mockResolvedValueOnce({ agent: first, dispose })
+      .mockResolvedValueOnce({ agent: second, dispose: () => Promise.resolve() })
+
+    await agents.resolveObservedAgent(observation(meta))
+    const releasing = agents.release(meta.id)
+    const resuming = agents.resolveObservedAgent(observation(meta))
+    await Promise.resolve()
+    expect(resume).toHaveBeenCalledTimes(1)
+
+    gate.resolve(undefined)
+    await releasing
+    await expect(resuming).resolves.toEqual({ agent: second })
+    expect(resume).toHaveBeenCalledTimes(2)
+    expect(agents.activatedSessions()).toEqual([meta.id])
+  })
+
+  it('disposes owned handles when the controller unloads', async () => {
+    const { ctx, agents } = await harness()
+    const meta = header('owned-unload')
+    const dispose = vi.fn(() => Promise.resolve())
+    vi.spyOn(ctx.agents, 'resume').mockResolvedValue({ agent: unpublishedAgent(ctx, meta), dispose })
+
+    await agents.resolveObservedAgent(observation(meta))
+    await ctx.fiber.dispose()
+
+    expect(dispose).toHaveBeenCalledTimes(1)
+    expect(agents.activatedSessions()).toEqual([])
+  })
+})

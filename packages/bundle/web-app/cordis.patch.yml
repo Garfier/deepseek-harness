@@ -28,6 +28,10 @@
   config:
     path: ':memory:'
     openAt: never
+    # A prepared cold Session holds its whole parsed log (measured: 576 MB for
+    # a 292 MB Session), so the default of five retains several GB. Two covers
+    # moving between the Session in view and one recent one.
+    preparedSessionCacheSize: 2
 
 # ── web-only host rows, the transport layer, and the browser roster ─────────
 
