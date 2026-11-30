@@ -4,7 +4,7 @@ import type {} from '@deepseek-ai/dsh-fs'
 import { randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent, AgentOptions, AgentSetup } from '@deepseek-ai/dsh-agent'
+import type { Agent, AgentHandle, AgentOptions, AgentSetup } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
@@ -118,6 +118,10 @@ export class ApiSessionAgentController {
   private readonly resumes = new Map<SessionId, Promise<Agent>>()
   private readonly claims = new Map<SessionId, Promise<void>>()
   private readonly imageAdmissionChains = new WeakMap<Agent, Promise<void>>()
+  /** Agents this controller resumed; the disposer is the only capability to release them. */
+  private readonly handles = new Map<SessionId, AgentHandle>()
+  /** Releases in flight, so a resume admitted during teardown waits for the same Session. */
+  private readonly releases = new Map<SessionId, Promise<void>>()
 
   /** @param ctx - Host context carrying Agent, model, persistence, and Typert services. */
   constructor(private readonly ctx: Context) {}
@@ -127,6 +131,16 @@ export class ApiSessionAgentController {
    */
   initialize(): void {
     const ctx = this.ctx
+    // Owned handles outlive individual requests; the controller's own teardown
+    // releases them so a Host restart never leaves an Agent running.
+    ctx.effect(() => async () => {
+      const handles = [...this.handles.values()]
+      this.handles.clear()
+      await Promise.allSettled(handles.map(handle => handle.dispose()))
+    }, 'api-session-agents.ownedHandles')
+    ctx.on('agent/disposed', ({ agent }) => {
+      if (this.handles.get(agent.id)?.agent === agent) this.handles.delete(agent.id)
+    }, { global: true })
     ctx.typert.lookups.configure('agent', async (sessionId: SessionId) => {
       const found = await this.resolveAgent(sessionId)
       if ('error' in found) throw found.error
@@ -154,6 +168,37 @@ export class ApiSessionAgentController {
   }
 
   /**
+   * Sessions whose Agent this controller resumed and still owns.
+   * @returns resident Session identities in no promised order.
+   */
+  activatedSessions(): readonly SessionId[] {
+    return [...this.handles.keys()]
+  }
+
+  /**
+   * Stop and release the Agent this controller owns for one Session.
+   *
+   * The owned handle is dropped before teardown starts, so a concurrent
+   * {@link resolveAgent} waits on the in-flight release and then resumes a cold
+   * Session instead of adopting the Agent being disposed.
+   * @param sessionId - ordinary Session whose Agent should stop.
+   * @returns whether this controller owned and released an Agent.
+   */
+  async release(sessionId: SessionId): Promise<boolean> {
+    const handle = this.handles.get(sessionId)
+    if (handle === undefined) return false
+    this.handles.delete(sessionId)
+    const releasing = handle.dispose()
+    this.releases.set(sessionId, releasing)
+    try {
+      await releasing
+    } finally {
+      if (this.releases.get(sessionId) === releasing) this.releases.delete(sessionId)
+    }
+    return true
+  }
+
+  /**
    * Resolve one ordinary Session from an already-retained exact observation.
    * @param observation - Host-owned observation whose preparation stays pinned through setup.
    * @returns the live Agent or a stable Session-domain failure.
@@ -166,6 +211,9 @@ export class ApiSessionAgentController {
     sessionId: SessionId,
     observation?: SessionObservation,
   ): Promise<ApiSessionAgentResult> {
+    // A release in flight owns this Session's teardown. Waiting keeps the
+    // caller from adopting the Agent that is being disposed.
+    await this.releases.get(sessionId)?.then(() => undefined, () => undefined)
     const live = this.liveAgent(sessionId)
     if (live !== undefined) return live
     const attached = this.ctx.sessions.get(sessionId)
@@ -312,11 +360,13 @@ export class ApiSessionAgentController {
     if (published !== undefined && hasApiSessionSubagentOwner(published)) {
       throw new ApiSessionSubagentOwnership(sessionId)
     }
-    return (await this.ctx.agents.resume({
+    const handle = await this.ctx.agents.resume({
       resumeSessionId: sessionId,
       agentOptions: this.agentOptions(),
       setup: composition.setup,
-    })).agent
+    })
+    this.handles.set(sessionId, handle)
+    return handle.agent
   }
 
   private async inOrder<Value>(sessionId: SessionId, operation: () => Promise<Value>): Promise<Value> {
@@ -366,11 +416,13 @@ export class ApiSessionAgentController {
     if (!reusable) return this.createMinted(request.cwd, composition)
     this.assertPresetApplicable(sessionId, request.agentPreset)
     try {
-      return (await this.ctx.agents.resume({
+      const handle = await this.ctx.agents.resume({
         resumeSessionId: sessionId,
         agentOptions: this.agentOptions(),
         setup: this.reuseSetup(composition),
-      })).agent
+      })
+      this.handles.set(sessionId, handle)
+      return handle.agent
     } catch (error: unknown) {
       if (error instanceof ApiSessionStartedSinceObserved) return this.createMinted(request.cwd, composition)
       if (!(error instanceof Error) || error.name !== 'SessionAlreadyOwnedError') throw error
