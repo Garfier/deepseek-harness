@@ -1,7 +1,7 @@
 /** Target-scoped Host changes, fresh filesystem metadata, and watcher ownership. */
 import { afterEach, beforeEach, describe, expect, it, onTestFailed, vi } from 'vitest'
 import type { Mock, MockInstance } from 'vitest'
-import { mkdir, rename, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import type { Context } from '@deepseek-ai/cordis'
@@ -463,6 +463,40 @@ describe('workspaceFiles.changes — backends and access', () => {
     mark('checking-end')
     await expect(stream.next()).resolves.toEqual({ done: true, value: undefined })
     mark('complete')
+  })
+
+  it('reports in-place writes, replacement, deletion, and recreation through the real local watcher', async () => {
+    watch.mockRestore()
+    const path = join(harness.outside, 'published.txt')
+    const staging = join(harness.outside, 'staged.txt')
+    const target = await harness.ctx.fs.resolve(path)
+    await writeFile(path, 'initial')
+    const service = harness.endpoint()
+    const stream = open(service, path)
+    await ready(stream)
+    const absolutePath = harness.ctx.fs.processPath(target)
+    const observeAfter = async (operation: () => Promise<unknown>) => {
+      await operation()
+      const pending = stream.next()
+      const info = await harness.ctx.fs.stat(target)
+      await expect(pending).resolves.toEqual({
+        done: false,
+        value: {
+          kind: 'change',
+          change: info === undefined ? { absolutePath, absent: true } : { absolutePath, version: info.version },
+        },
+      })
+    }
+    await observeAfter(async () => { await appendFile(path, '-edited') })
+    await writeFile(staging, 'replacement')
+    await observeAfter(async () => {
+      await writeFile(staging, 'replacement')
+      await rename(staging, path)
+    })
+    await observeAfter(async () => { await rm(path) })
+    await observeAfter(async () => { await writeFile(path, 'recreated') })
+    await stream.close()
+    await expect(stream.next()).resolves.toEqual({ done: true, value: undefined })
   })
 
   it.each(['create', 'modify', 'remove'] as const)(

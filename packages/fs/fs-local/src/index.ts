@@ -9,8 +9,9 @@ import type { PatchHunk } from '@deepseek-ai/dsh-fs-patch'
 import { Context } from '@deepseek-ai/cordis'
 import { constants as bufferConstants } from 'node:buffer'
 import { once } from 'node:events'
+import { watch as watchNative } from 'node:fs'
 import { watch } from 'chokidar'
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import z from '@deepseek-ai/schemastery'
 import { FileSystem, FsError, type FsVersion } from '@deepseek-ai/dsh-fs'
@@ -76,8 +77,35 @@ export class LocalFileSystem extends FileSystem {
   override async watch(target: FsTarget, changed: (error?: Error) => void, signal: AbortSignal): Promise<() => Promise<void>> {
     signal.throwIfAborted()
     const path = resolve(this.processPath(target))
-    const directory = (await this.stat(target, signal))?.type === 'directory'
+    const info = await this.stat(target, signal)
     signal.throwIfAborted()
+    if (info?.type === 'file') {
+      // A parent watch follows the name across replacement without scanning siblings.
+      const name = basename(path)
+      const onChange = (_event: string, entry: string | Buffer | null): void => {
+        if (entry === null || entry.toString() === name) changed()
+      }
+      const watcher = watchNative(dirname(path), onChange)
+      const closed = Promise.withResolvers<void>()
+      const onError = (error: unknown): void => {
+        // Node also releases the native handle on error and can omit 'close'.
+        closed.resolve(undefined)
+        changed(error instanceof Error ? error : new Error(String(error)))
+      }
+      watcher.once('close', () => { closed.resolve(undefined) })
+      watcher.on('error', onError)
+      let closing: Promise<void> | undefined
+      return () => {
+        if (closing === undefined) {
+          watcher.removeListener('error', onError)
+          watcher.removeListener('change', onChange)
+          watcher.close()
+          closing = closed.promise
+        }
+        return closing
+      }
+    }
+    const directory = info?.type === 'directory'
     const root = directory ? path : dirname(path)
     const watcher = watch(root, {
       ignoreInitial: true, depth: 0,
