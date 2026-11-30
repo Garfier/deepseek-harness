@@ -1,7 +1,10 @@
-/** Watch initialization and asynchronous release at the Chokidar adapter. */
+/** Watch filtering, error reporting, and asynchronous release at the adapters. */
 import { Context } from '@deepseek-ai/cordis'
 import type { FsTargetKey, FsVersion } from '@deepseek-ai/dsh-fs'
 import { brandString } from '@deepseek-ai/dsh-brand'
+import { EventEmitter } from 'node:events'
+import type { FSWatcher } from 'node:fs'
+import * as fs from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import * as chokidar from 'chokidar'
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
@@ -11,6 +14,9 @@ vi.mock('chokidar', async (importOriginal) => {
   const original = await importOriginal<typeof import('chokidar')>()
   return { ...original, watch: vi.fn(original.watch) }
 })
+vi.mock('node:fs', async importOriginal => ({
+  ...await importOriginal<typeof import('node:fs')>(), watch: vi.fn(),
+}))
 
 afterEach(() => { vi.restoreAllMocks() })
 
@@ -22,6 +28,11 @@ async function setup(kind: 'file' | 'directory' | 'missing' = 'file') {
     started.resolve(undefined)
     return watcher
   })
+  const native = new EventEmitter() as FSWatcher
+  native.close = vi.fn(() => { queueMicrotask(() => { native.emit('close') }) })
+  onTestFinished(() => { native.close() })
+  const nativeWatch = vi.mocked(fs.watch as (path: fs.PathLike, callback: fs.WatchListener<string | Buffer>) => FSWatcher)
+    .mockReset().mockReturnValue(native)
   const ctx = new Context()
   onTestFinished(() => ctx.fiber.dispose())
   await ctx.plugin(LocalFileSystem)
@@ -32,12 +43,12 @@ async function setup(kind: 'file' | 'directory' | 'missing' = 'file') {
   const changed = vi.fn<(error?: Error) => void>()
   const controller = new AbortController()
   onTestFinished(() => { controller.abort() })
-  return { watcher, watch, fs: ctx.fs, target, changed, controller, path, stat, started: started.promise }
+  return { watcher, watch, native, nativeWatch, fs: ctx.fs, target, changed, controller, path, stat, started: started.promise }
 }
 
 describe('local filesystem watch', () => {
-  it.each(['file', 'missing'] as const)('waits for the parent watch of a %s target and awaits closure', async (kind) => {
-    const h = await setup(kind)
+  it('waits for the parent watch of a missing target and awaits closure', async () => {
+    const h = await setup('missing')
     const pending = h.fs.watch(h.target, h.changed, h.controller.signal)
     await h.started
     const ignored = h.watch.mock.calls[0]![1]!.ignored
@@ -95,6 +106,7 @@ describe('local filesystem watch', () => {
     h.controller.abort()
     metadata.resolve(undefined)
     await rejected
+    expect(h.nativeWatch).not.toHaveBeenCalled()
     expect(h.watch).not.toHaveBeenCalled()
   })
 
@@ -103,10 +115,11 @@ describe('local filesystem watch', () => {
     h.controller.abort()
     await expect(h.fs.watch(h.target, h.changed, h.controller.signal)).rejects.toThrow()
     expect(h.watch).not.toHaveBeenCalled()
+    expect(h.nativeWatch).not.toHaveBeenCalled()
   })
 
-  it('closes the acquired watcher when initialization is cancelled', async () => {
-    const h = await setup()
+  it('closes the acquired Chokidar watcher when initialization is cancelled', async () => {
+    const h = await setup('missing')
     const pending = h.fs.watch(h.target, h.changed, h.controller.signal)
     const rejected = expect(pending).rejects.toThrow()
     await h.started
@@ -116,10 +129,10 @@ describe('local filesystem watch', () => {
     expect(h.changed).not.toHaveBeenCalled()
   })
 
-  it('reports initialization errors and closes before rejecting', async () => {
-    const h = await setup()
-    const error = new Error('watch failed')
+  it('reports Chokidar initialization errors and closes before rejecting', async () => {
+    const h = await setup('missing')
     const pending = h.fs.watch(h.target, h.changed, h.controller.signal)
+    const error = new Error('watch failed')
     const rejected = expect(pending).rejects.toBe(error)
     await h.started
     h.watcher.emit('error', error)
@@ -128,8 +141,8 @@ describe('local filesystem watch', () => {
     expect(h.watcher.closed).toBe(true)
   })
 
-  it('normalizes watcher errors after initialization', async () => {
-    const h = await setup()
+  it('normalizes Chokidar errors after initialization', async () => {
+    const h = await setup('missing')
     const pending = h.fs.watch(h.target, h.changed, h.controller.signal)
     await h.started
     h.watcher.emit('ready')
@@ -141,5 +154,52 @@ describe('local filesystem watch', () => {
     expect(h.changed.mock.calls).toEqual([[error], [new Error('watch unavailable')]])
     await close()
     expect(h.watcher.closed).toBe(true)
+  })
+
+  it('filters native notifications to an existing file and closes once', async () => {
+    const h = await setup()
+    let listener: fs.WatchListener<string | Buffer> | undefined
+    h.nativeWatch.mockImplementationOnce((_path, callback: fs.WatchListener<string | Buffer>) => {
+      listener = callback
+      return h.native
+    })
+    const close = await h.fs.watch(h.target, h.changed, h.controller.signal)
+    expect(h.nativeWatch).toHaveBeenCalledExactlyOnceWith(dirname(h.path), expect.any(Function))
+    expect(h.watch).not.toHaveBeenCalled()
+    if (listener === undefined) throw new Error('Native callback was not registered')
+    listener('change', 'unrelated.txt')
+    listener('rename', Buffer.from('unrelated.txt'))
+    expect(h.changed).not.toHaveBeenCalled()
+    listener('change', 'file.txt')
+    listener('rename', Buffer.from('file.txt'))
+    listener('rename', null)
+    expect(h.changed).toHaveBeenCalledTimes(3)
+    const first = close()
+    expect(close()).toBe(first)
+    expect(h.native.close).toHaveBeenCalledOnce()
+    await first
+    h.native.emit('change', 'change', 'file.txt')
+    expect(h.changed).toHaveBeenCalledTimes(3)
+  })
+
+  it('rejects native acquisition failures', async () => {
+    const h = await setup()
+    const error = new Error('watch failed')
+    h.nativeWatch.mockImplementationOnce(() => { throw error })
+    await expect(h.fs.watch(h.target, h.changed, h.controller.signal)).rejects.toBe(error)
+    expect(h.changed).not.toHaveBeenCalled()
+  })
+
+  it('normalizes native errors and resolves close after an error', async () => {
+    const h = await setup()
+    const close = await h.fs.watch(h.target, h.changed, h.controller.signal)
+    const error = new Error('watch failed')
+    h.native.emit('error', error)
+    h.native.emit('error', 'watch unavailable')
+    const first = close()
+    await close()
+    await first
+    expect(h.changed.mock.calls).toEqual([[error], [new Error('watch unavailable')]])
+    expect(h.native.close).toHaveBeenCalledOnce()
   })
 })
