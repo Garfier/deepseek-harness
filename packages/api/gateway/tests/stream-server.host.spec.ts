@@ -52,7 +52,7 @@ describe('Remote stream mux server carrier lifecycle', () => {
     await closed
   })
 
-  it('requires two missed heartbeats before terminating an unresponsive socket', async () => {
+  it('honors the configured inactivity timeout before terminating an unresponsive socket', async () => {
     const entry = await startMux(async (_endpoint, _payload, _uplink, _peer, control) => waitForAbort(control.signal), 20)
     const client = await connect(entry.url)
     const serverSocket = acceptedSocket(entry.mux)
@@ -65,6 +65,32 @@ describe('Remote stream mux server carrier lifecycle', () => {
     expect(terminated).not.toHaveBeenCalled()
     await vi.waitFor(() => { expect(terminated).toHaveBeenCalledOnce() })
     await closed
+  })
+
+  it('allows an unresponsive socket until the independently configured inactivity timeout', async () => {
+    let now = 0
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now)
+    try {
+      const entry = await startMux(
+        async (_endpoint, _payload, _uplink, _peer, control) => waitForAbort(control.signal),
+        20, 262_144, true, undefined, 1_048_576, 1_000,
+      )
+      const client = await connect(entry.url, false)
+      const terminated = vi.spyOn(acceptedSocket(entry.mux), 'terminate')
+      const closed = once(client, 'close')
+      const closedEarly = closed.then(() => {
+        throw new Error('the socket closed before four Ping intervals and the configured inactivity timeout')
+      })
+
+      await Promise.race([pings(client, 4), closedEarly])
+      expect(terminated).not.toHaveBeenCalled()
+
+      now = 1_000
+      await vi.waitFor(() => { expect(terminated).toHaveBeenCalledOnce() })
+      await closed
+    } finally {
+      clock.mockRestore()
+    }
   })
 
   it('counts inbound frames as liveness while Pong is delayed', async () => {
@@ -854,10 +880,12 @@ async function startMux(
   compression = true,
   peer?: PeerScope,
   streamOutboxBytes = 1_048_576,
+  heartbeatTimeoutMs = heartbeatIntervalMs * 3,
 ): Promise<RunningMux> {
   const admitted = peer ?? await fixturePeer()
   const mux = new RemoteStreamMuxServer(open, mapFailure, {
     heartbeatIntervalMs,
+    heartbeatTimeoutMs,
     streamInboxBytes,
     streamOutboxBytes,
     compression,
