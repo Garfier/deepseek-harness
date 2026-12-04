@@ -146,6 +146,7 @@ type ConnectionRpcResult = Awaited<ReturnType<ConnectionRpcHandler>>
 type ConnectionRpcError = Extract<ConnectionRpcResult, { readonly ok: false }>['error']
 const NEVER_ABORTED_SIGNAL = new AbortController().signal
 const DEFAULT_WEBSOCKET_HEARTBEAT_INTERVAL_MS = 2_000
+const DEFAULT_WEBSOCKET_HEARTBEAT_TIMEOUT_MS = 30_000
 const DEFAULT_STREAM_INBOX_BYTES = 262_144
 const DEFAULT_STREAM_OUTBOX_BYTES = 1_048_576
 const EMPTY_ASYNC_ITERABLE: AsyncIterable<never> = {
@@ -158,6 +159,11 @@ const SRC_JSON_CODEC: TypertCodec = { mode: 'src-json' }
 export interface Config {
   /** WebSocket Ping interval from 1 through 2,147,483,647 milliseconds. @default 2000 */
   readonly websocketHeartbeatIntervalMs?: number
+  /**
+   * WebSocket peer inactivity tolerated before termination, from 1 through 2,147,483,647 milliseconds and independent
+   * of the Ping interval. @default 30000
+   */
+  readonly websocketHeartbeatTimeoutMs?: number
   /** Buffered uplink frame bytes one logical stream may hold before it fails with `gateway/uplink-overflow`. @default 262144 */
   readonly streamInboxBytes?: number
   /**
@@ -171,6 +177,7 @@ export interface Config {
 
 interface ResolvedConfig extends Config {
   readonly websocketHeartbeatIntervalMs: number
+  readonly websocketHeartbeatTimeoutMs: number
   readonly streamInboxBytes: number
   readonly streamOutboxBytes: number
   readonly websocketCompression: 'none' | 'deflate'
@@ -222,6 +229,8 @@ export class TypertGatewayService extends Service implements TypertGateway {
   static Config: z<Config> = z.object({
     websocketHeartbeatIntervalMs: z.number().step(1).min(1).max(MAX_TIMER_DELAY_MS)
       .default(DEFAULT_WEBSOCKET_HEARTBEAT_INTERVAL_MS),
+    websocketHeartbeatTimeoutMs: z.number().step(1).min(1).max(MAX_TIMER_DELAY_MS)
+      .default(DEFAULT_WEBSOCKET_HEARTBEAT_TIMEOUT_MS),
     streamInboxBytes: z.number().step(1).min(1).default(DEFAULT_STREAM_INBOX_BYTES),
     streamOutboxBytes: z.number().step(1).min(1).default(DEFAULT_STREAM_OUTBOX_BYTES),
     websocketCompression: z.union([z.const('none'), z.const('deflate')]).default('deflate'),
@@ -267,6 +276,7 @@ export class TypertGatewayService extends Service implements TypertGateway {
           this.wireStream.failure,
           {
             heartbeatIntervalMs: resolved.websocketHeartbeatIntervalMs,
+            heartbeatTimeoutMs: resolved.websocketHeartbeatTimeoutMs,
             streamInboxBytes: resolved.streamInboxBytes,
             streamOutboxBytes: resolved.streamOutboxBytes,
             compression: resolved.websocketCompression === 'deflate',

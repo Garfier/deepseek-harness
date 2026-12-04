@@ -1,0 +1,22 @@
+# Bilingual-pair consistency record for 2026-12-04-websocket-heartbeat-inactivity-timeout.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/bug-fix/2026-12-04-websocket-heartbeat-inactivity-timeout.md
+/agent-note-websocket-heartbeat-inactivity-timeout:
+  en: 62e8f96258f7eb43
+  zh: f1d3f0b538f05421
+/agent-note-websocket-heartbeat-inactivity-timeout/problem:
+  en: 34536c44118b17e3
+  zh: 3af607c27c5d70f1
+/agent-note-websocket-heartbeat-inactivity-timeout/decision:
+  en: 6bf79d12cdae3a48
+  zh: fc33b811c2e5c13e
+/agent-note-websocket-heartbeat-inactivity-timeout/alternatives-considered:
+  en: 4b6671f0c43dc57b
+  zh: 14086bd0e300b453
+/agent-note-websocket-heartbeat-inactivity-timeout/consequences:
+  en: 60b401dc60bf03f3
+  zh: 798acd3145caf8aa
+/agent-note-websocket-heartbeat-inactivity-timeout/testing:
+  en: fc9c6ee87376828f
+  zh: 859d9d5bb865b9d7
