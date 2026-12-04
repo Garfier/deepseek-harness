@@ -61,10 +61,12 @@ export class HistoryController {
   }
 
   /**
-   * Read exact projections or migration cache hints without activating the Session.
+   * Read exact projections, cache hints, or migration hints without activating the Session.
+   * A Session with no live Agent answers from its durable projection checkpoint, so listing many stored Sessions never
+   * folds their artifacts; the exact observation is read only when no checkpoint exists for the log lifecycle.
    * @param request - Session identity whose exact projection baseline is required.
    * @param signal - read cancellation.
-   * @returns exact sequenced values, migration cache hints, or null when absent.
+   * @returns exact sequenced values, checkpoint hints, migration cache hints, or null when absent.
    */
   async projections(request: SessionProjectionsRequest, signal: AbortSignal): Promise<SessionProjectionsValue> {
     const { sessionId } = request
@@ -80,9 +82,14 @@ export class HistoryController {
       } else {
         const stored = await this.ctx.get('sessionPersistence')?.stat(sessionId, { signal })
         signal.throwIfAborted()
+        const checkpoint = stored === undefined
+          ? undefined
+          : this.ctx.get('sessionProjectionCache')?.cachedSnapshot(stored.header)
         if (stored?.formatStatus === 'migration-required') {
-          const cached = this.ctx.get('sessionProjectionCache')?.cachedSnapshot(stored.header)
-          return { kind: 'migration-required', values: { ...cached?.values } as SessionProjectionValues }
+          return { kind: 'migration-required', values: { ...checkpoint?.values } as SessionProjectionValues }
+        }
+        if (checkpoint !== undefined) {
+          return { kind: 'cached', values: { ...checkpoint.values } as SessionProjectionValues }
         }
         return await this.usingObservation({ sessionId: request.sessionId, projection: true }, signal, observation => ({
           kind: 'sequenced' as const,

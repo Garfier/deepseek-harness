@@ -1043,6 +1043,18 @@ describe('subagent catalogs', () => {
     expect(remote.session.projections.mock.calls.map(([request]) => request)).toHaveLength(1)
   })
 
+  it('applies a cold checkpoint baseline as cached hints and reads it once', async ({ mock, remote }) => {
+    const manager = makeManager(mock, remote)
+    onTestFinished(() => manager.dispose())
+    remote.session.projections.mockResolvedValueOnce(ok({ kind: 'cached', values: { title: 'cached title' } }))
+    await manager.refreshProjections(S1)
+    expect(manager.getListSnapshot().projectionsBySession[S1]).toMatchObject({
+      state: 'ready', values: { title: 'cached title' },
+    })
+    await manager.refreshProjections(S1)
+    expect(remote.session.projections).toHaveBeenCalledTimes(1)
+  })
+
   it('retries a migration-deferred projection read and accepts the completed catalog', async ({ mock, remote }) => {
     const manager = makeManager(mock, remote)
     remote.session.projections.mockResolvedValueOnce(ok({ kind: 'migration-required', values: {} }))

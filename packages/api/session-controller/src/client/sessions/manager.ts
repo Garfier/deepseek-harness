@@ -360,6 +360,11 @@ export class SessionManager {
               case 'migration-required':
                 store.applyCached(value.values)
                 break
+              // A cold Session's durable checkpoint is a list hint: applied without a cursor so every frame of a
+              // connected Session supersedes it.
+              case 'cached':
+                store.applyCached(value.values)
+                break
               default:
                 assertNever(value, 'session projections result')
             }

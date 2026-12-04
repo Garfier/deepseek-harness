@@ -246,6 +246,21 @@ describe('Session projection discovery', () => {
     expect(fixture.ctx.agents.get(parent.header.id)).toBeUndefined()
   })
 
+  it('serves a current-format cold baseline from its durable checkpoint without opening the log', async () => {
+    const fixture = await harness()
+    const parent = await stored(fixture, brandString<SessionId>('checkpoint-cold'))
+    const cache = await seedCache(fixture, parent.header, 'absent')
+    const open = vi.spyOn(fixture.ctx.sessionPersistence, 'open')
+    const observe = vi.spyOn(fixture.ctx.sessionQuery, 'observeSession')
+
+    await expect(fixture.controller.projections({ sessionId: parent.header.id }, new AbortController().signal))
+      .resolves.toEqual({ kind: 'cached', values: { title: 'cached title' } })
+    expect(observe).not.toHaveBeenCalled()
+    expect(open).not.toHaveBeenCalled()
+    expect(fixture.ctx.sessions.get(parent.header.id)).toBeUndefined()
+    expect(await readFile(cache.path, 'utf8')).toBe(cache.bytes)
+  })
+
   it('reports read-prepared historical files as migration-required until a successor is published', async () => {
     const fixture = await harness()
     const parent = await stored(fixture, brandString<SessionId>('prepared-cold'), {}, 3)
