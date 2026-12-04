@@ -4156,7 +4156,7 @@ export interface Config extends SessionQueryConfig {
   snippetChars?: number
   /** Maximum concurrent persisted-log reads in one inherited batch read. Defaults to 4. */
   persistedReadConcurrency?: number
-  /** Maximum cold prepared-Session observations the inherited reader retains for reuse. Defaults to 5. */
+  /** Maximum cold prepared-Session observations the inherited reader retains for reuse. Defaults to 2. */
   preparedSessionCacheSize?: number
 }
 
